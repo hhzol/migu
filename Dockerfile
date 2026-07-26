@@ -31,4 +31,3 @@ ENV programInfoUpdateInterval=1
 ENV TZ=Asia/Shanghai
 
 CMD ["./migu-server"]
-EOF

@@ -46,7 +46,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: |
-            ${{ secrets.DOCKER_USERNAME }}/migu-server
+            ${{ secrets.DOCKER_USERNAME }}/migu
             ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=branch

@@ -14,93 +14,135 @@ import (
 	"encoding/hex"
 )
 
+
 func requestMigu(
 	pid string,
 	rateType int,
 ) (string, error) {
 
-	timestamp := strconv.FormatInt(
-		time.Now().UnixMilli(),
-		10,
-	)
+	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
 
-	appVersion := "2600034600"
+	// 新版 Android 客户端参数
+	appVersion := "26000370"
+	appVersionHeader := "2600037000"
+	channelID := "2600037000-99000-200300220100002"
 
-	str := timestamp + pid + appVersion[:8]
-
+	// 新版签名算法
+	str := timestamp + pid + appVersion
 	md5Value := MD5(str)
 
-	salt := fmt.Sprintf(
-		"%06d25",
-		rand.Intn(1000000),
-	)
-
-	suffix := "2cac4f2c6c3346a5b34e085725ef7e33migu" + salt[:4]
-
+	salt := "1230024"
+	suffix := "3ce941cc3cbc40528bfd1c64f9fdf6c0migu0123"
 	sign := MD5(md5Value + suffix)
 
+	// 新版播放请求参数
 	params := url.Values{}
-
 	params.Set("sign", sign)
 	params.Set("rateType", strconv.Itoa(rateType))
 	params.Set("contId", pid)
 	params.Set("timestamp", timestamp)
 	params.Set("salt", salt)
-	// Remove flvEnable=true so Migu returns m3u8 instead of flv
+	params.Set("flvEnable", "true")
 	params.Set("super4k", "true")
 	params.Set("h265N", "true")
+	params.Set("4kvivid", "true")
+	params.Set("2Kvivid", "true")
+	params.Set("vivid", "2")
 
 	reqURL := "https://play.miguvideo.com/playurl/v1/play/playurl?" + params.Encode()
 
-	req, err := http.NewRequest(
-		"GET",
-		reqURL,
-		nil,
-	)
+	// 新版请求 Header
+	headers := http.Header{}
+	headers.Set("AppVersion", appVersionHeader)
+	headers.Set("TerminalId", "android")
+	headers.Set("X-UP-CLIENT-CHANNEL-ID", channelID)
 
-	if err != nil {
-		return "", err
-	}
-
-	req.Header.Set("AppVersion", appVersion)
-	req.Header.Set("TerminalId", "android")
-	req.Header.Set("X-UP-CLIENT-CHANNEL-ID", "2600034600-99000-201600010010028")
-	req.Header.Set(
-		"ClientId",
-		MD5(strconv.FormatInt(time.Now().UnixMilli(), 10)),
-	)
-	req.Header.Set("appCode", "miguvideo_default_android")
+	// 不发送 ClientId 和 appCode
 
 	client := &http.Client{
 		Timeout: 10 * time.Second,
 	}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
+	request := func() ([]byte, error) {
+		req, err := http.NewRequest("GET", reqURL, nil)
+		if err != nil {
+			return nil, err
+		}
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
+		req.Header = headers.Clone()
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		return io.ReadAll(resp.Body)
 	}
 
+	// 解析播放接口响应
 	var result struct {
 		Rid  string `json:"rid"`
 		Body struct {
 			URLInfo struct {
-				URL string `json:"url"`
+				URL      string `json:"url"`
+				RateType string `json:"rateType"`
 			} `json:"urlInfo"`
+			Content struct {
+				ContID string `json:"contId"`
+			} `json:"content"`
 		} `json:"body"`
 	}
 
-	err = json.Unmarshal(body, &result)
+	body, err := request()
 	if err != nil {
 		return "", err
 	}
 
+	if err := json.Unmarshal(body, &result); err != nil {
+		return "", err
+	}
+
+	// 会员权限不足时，按照上游逻辑降低画质重试
+	if result.Rid == "TIPS_NEED_MEMBER" {
+		respRateType, _ := strconv.Atoi(result.Body.URLInfo.RateType)
+
+		if respRateType > 4 {
+			rateType = 4
+		} else {
+			rateType = 3
+		}
+
+		params.Set("rateType", strconv.Itoa(rateType))
+		reqURL = "https://play.miguvideo.com/playurl/v1/play/playurl?" + params.Encode()
+
+		body, err = request()
+		if err != nil {
+			return "", err
+		}
+
+		if err := json.Unmarshal(body, &result); err != nil {
+			return "", err
+		}
+
+		if result.Rid == "TIPS_NEED_MEMBER" {
+			rateType = 3
+			params.Set("rateType", "3")
+			reqURL = "https://play.miguvideo.com/playurl/v1/play/playurl?" + params.Encode()
+
+			body, err = request()
+			if err != nil {
+				return "", err
+			}
+
+			if err := json.Unmarshal(body, &result); err != nil {
+				return "", err
+			}
+		}
+	}
+
 	finalURL := result.Body.URLInfo.URL
+
 	if finalURL == "" {
 		return "", fmt.Errorf(
 			"empty play url rid=%s response=%s",
@@ -109,10 +151,18 @@ func requestMigu(
 		)
 	}
 
-	// Retry mechanism ported directly from fetchURLByAndroid720p.js
+	// 使用服务端返回的节目 ID
+	if result.Body.Content.ContID != "" {
+		pid = result.Body.Content.ContID
+	}
+
+	// 检查播放地址重定向
 	noRedirectClient := &http.Client{
 		Timeout: 5 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		CheckRedirect: func(
+			req *http.Request,
+			via []*http.Request,
+		) error {
 			return http.ErrUseLastResponse
 		},
 	}
@@ -127,9 +177,11 @@ func requestMigu(
 		if err != nil {
 			break
 		}
+
 		checkResp.Body.Close()
 
 		location := checkResp.Header.Get("Location")
+
 		if location == "" {
 			time.Sleep(150 * time.Millisecond)
 			continue
@@ -145,6 +197,7 @@ func requestMigu(
 
 	return finalURL, nil
 }
+
 
 func GetAndroidURL(
 	pid string,
